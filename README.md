@@ -9,17 +9,17 @@ deliberately outdated sample dependencies so the scanners have something to find
 
 ## What runs
 
-One workflow, `.github/workflows/security-scan.yml`, with four jobs:
+One workflow, `.github/workflows/security-scan.yml`, with three jobs:
 
 | Job | When | Output |
 |---|---|---|
 | `trivy` | PRs, pushes to `main`, nightly, manual | `trivy-report` artifact |
 | `renovate` | pushes, nightly, manual | `renovate-report` artifact + job summary of the updates Renovate *would* propose |
-| `osv-scanner` | pushes, nightly, manual | under evaluation next to Trivy; `osv-report` artifact |
-| `defectdojo` | after the scans (not on PRs) | Trivy and OSV findings in DefectDojo (product type `Pilot`, product = repo name) |
+| `defectdojo` | after the scans (not on PRs) | Trivy findings in DefectDojo (product type `Pilot`, product = repo name) |
 
 Renovate runs with `RENOVATE_DRY_RUN=full`: it **never creates branches or pull requests**.
-Approaches that were tried and dropped are left in the workflow as comments.
+Approaches that were tried and dropped (incl. OSV-Scanner as a second scanner) are left in the
+workflow as comments, together with the evidence.
 
 ## Adding it to your repo
 
