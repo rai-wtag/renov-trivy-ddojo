@@ -1,0 +1,4 @@
+trivy-report.*
+osv-report.*
+renovate-report.json
+node_modules/
