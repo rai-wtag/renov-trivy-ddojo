@@ -405,8 +405,11 @@ jobs:
               out[bucket].push({ ...base, title, severity, description, mitigation,
                 date: firstSeen[key] || today, unique_id_from_tool: `renovate:${key}:${title}`, tags: ['renovate', bucket, ...tags] });
             };
-            const row = t => `| \`${d.name}\` | \`${d.file}\` | ${d.source || '-'} | \`${d.cur}\` | \`${t.version}\` | ${t.type}${t.security ? ' [SECURITY]' : ''} |`;
-            const table = targets => [`| Package | Manifest | Source | Current | Recommended | Update type |`, `|---|---|---|---|---|---|`, ...targets.map(row)].join('\n');
+            // Plain Markdown (bold, code, bullet lists): DefectDojo renders tables without borders,
+            // which made the first version hard to read.
+            const KIND = { major: 'Major upgrade', minor: 'Minor update', patch: 'Patch update' };
+            const header = `**${d.name}** \`${d.cur}\`  ·  ${d.source || 'unknown source'}  ·  \`${d.file}\``;
+            const option = t => `- ${KIND[t.type] || t.type} → **\`${t.version}\`**${t.security ? ' (security)' : ''}`;
             const targets = [d.targets.minorPatch, d.targets.major].filter(Boolean);
 
             if (cveCount) {
@@ -414,7 +417,10 @@ jobs:
               finding('upgrade-path',
                 `${d.name} ${d.cur} → ${targets.map(t => `${t.version} (${t.type})`).join(' / ')}`,
                 'Info',
-                `${table(targets)}\n\nThis package has open vulnerabilities in the "Trivy CVE Scan" test. Fix them there; these are the available upgrade paths.`,
+                [header, '',
+                  '**This package has known vulnerabilities.** They are listed in the "Trivy CVE Scan" test, with the version that fixes each one.', '',
+                  '**Newer versions you can move to:**', ...targets.map(option), '',
+                  'Work on the Trivy findings; use this list to choose the target version.'].join('\n'),
                 `${cveCount} open Trivy findings for \`${d.name}\` when this finding was created. Check the Trivy findings' fixed versions before choosing a target.\nCurrent Renovate recommendations: ${process.env.RUNS_URL}`,
                 ['has-cve']);
               continue;
@@ -424,7 +430,8 @@ jobs:
               finding(major ? 'major' : 'minor-patch',
                 `${d.name} ${d.cur} → ${t.version} (${t.type})`,
                 major ? 'Info' : 'Low',
-                `${table([t])}\n\n${major ? 'Major upgrade: may contain breaking changes, plan it.' : 'Minor/patch update: usually safe to apply after CI passes.'}`,
+                [header, '', option(t), '',
+                  major ? 'A major upgrade can contain breaking changes. Plan it.' : 'A minor or patch update is usually safe to apply once the tests pass.'].join('\n'),
                 `Update \`${d.name}\` in \`${d.file}\` from \`${d.cur}\` to \`${t.version}\`.\nCurrent Renovate recommendations: ${process.env.RUNS_URL}`,
                 [t.type]);
             }
