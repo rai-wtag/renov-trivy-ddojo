@@ -42,6 +42,6 @@ workflow as comments, together with the evidence.
 | Where | Setting | Default |
 |---|---|---|
 | workflow `env` | `FAIL_ON_SEVERITY` | empty = report only. `CRITICAL` fails the job on fixable criticals |
-| workflow `env` | `TRIVY_VERSION`, `RENOVATE_VERSION`, `OSV_SCANNER_VERSION` | pinned; bump deliberately |
+| workflow `env` | `TRIVY_VERSION`, `RENOVATE_VERSION` | pinned; bump deliberately |
 | `defectdojo` job `env` | `DEFECTDOJO_PRODUCT_TYPE`, `DEFECTDOJO_PRODUCT` | `Pilot`, repository name |
 | `renovate.json` | `minimumReleaseAge` | `7 days` (WellDev cooldown), skipped for security fixes |
