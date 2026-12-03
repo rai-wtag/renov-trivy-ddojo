@@ -428,8 +428,20 @@ jobs:
           }
 
           // Collect one entry per (manifest, dependency, current version): newest minor/patch and major target.
+          // Package facts Renovate reports per dependency (release dates, dependency type, links).
+          // Renovate gives no written reason for an update and fetches release notes only for PRs.
+          const info = new Map();
           const deps = new Map();
           for (const repo of Object.values(JSON.parse(fs.readFileSync(renovatePath, 'utf8')).repositories || {})) {
+            for (const pf of Object.values(repo.packageFiles || {}).flat()) {
+              for (const dep of pf.deps || []) {
+                info.set([pf.packageFile, dep.depName].join('|'), {
+                  depType: dep.prettyDepType || dep.depType, released: dep.currentVersionTimestamp,
+                  sourceUrl: dep.sourceUrl, changelogUrl: dep.changelogUrl, homepage: dep.homepage,
+                  updates: Object.fromEntries((dep.updates || []).map(u => [u.newVersion || u.newValue, u])),
+                });
+              }
+            }
             for (const branch of repo.branches || []) {
               const security = /\[SECURITY\]/.test(branch.prTitle || '');
               for (const u of branch.upgrades || []) {
@@ -462,8 +474,28 @@ jobs:
             // which made the first version hard to read.
             const KIND = { major: 'Major upgrade', minor: 'Minor update', patch: 'Patch update' };
             const header = `**${d.name}** \`${d.cur}\`  ·  ${d.source || 'unknown source'}  ·  \`${d.file}\``;
-            const option = t => `- ${KIND[t.type] || t.type} → **\`${t.version}\`**${t.security ? ' (security)' : ''}`;
+            const pkg = info.get([d.file, d.name].join('|')) || { updates: {} };
+            const day = ts => ts ? ts.slice(0, 10) : null;
+            const option = t => {
+              const released = day(pkg.updates[t.version]?.releaseTimestamp);
+              return `- ${KIND[t.type] || t.type} → **\`${t.version}\`**${released ? ` (released ${released})` : ''}${t.security ? ' (security)' : ''}`;
+            };
             const targets = [d.targets.minorPatch, d.targets.major].filter(Boolean);
+            // Only values that never change for this version pair: the description is part of
+            // the finding's identity in DefectDojo, so changing values would replace the finding.
+            const DEP_TYPE = { dependencies: 'runtime dependency', dependency: 'runtime dependency', devDependency: 'development dependency', devDependencies: 'development dependency',
+              test: 'test dependency', compile: 'compile dependency', runtime: 'runtime dependency',
+              provided: 'provided dependency', build: 'build plugin', plugin: 'build plugin', action: 'GitHub Action' };
+            const notes = pkg.changelogUrl || (/^https:\/\/github\.com\//.test(pkg.sourceUrl || '') ? `${pkg.sourceUrl}/releases` : pkg.sourceUrl);
+            // "Breaking: no" is not shown: Renovate reports it unreliably (e.g. for GitHub Actions majors).
+            const detailBlock = ts => { const details = [
+              day(pkg.released) && `- Your version \`${d.cur}\` was released on ${day(pkg.released)}.`,
+              pkg.depType && `- Used as: ${DEP_TYPE[pkg.depType] || pkg.depType}`,
+              ...ts.filter(t => pkg.updates[t.version]?.isBreaking).map(t => `- Renovate expects breaking changes in \`${t.version}\`.`),
+              notes && `- Release notes: [${notes}](${notes})`,
+              pkg.homepage && pkg.homepage !== pkg.sourceUrl && `- Homepage: [${pkg.homepage}](${pkg.homepage})`,
+            ].filter(Boolean);
+              return details.length ? ['', '**Details from Renovate**', ...details] : []; };
 
             if (cveCount) {
               // Vulnerable package: Trivy owns the CVEs (with deadlines); this is the route out, no deadline.
@@ -475,7 +507,7 @@ jobs:
                   // Relative link: works whether DefectDojo is opened via its own host or a tunnel.
                   ...(process.env.TRIVY_TEST_ID ? [`[➜ Show the open Trivy findings for ${trivy.pkg}](/finding/open?test=${process.env.TRIVY_TEST_ID}&component_name=${encodeURIComponent(trivy.pkg)})`, ''] : []),
                   '**Newer versions you can move to:**', ...targets.map(option), '',
-                  'Work on the Trivy findings; use this list to choose the target version.'].join('\n'),
+                  'Work on the Trivy findings; use this list to choose the target version.', ...detailBlock(targets)].join('\n'),
                 `${cveCount} open Trivy findings for \`${d.name}\` when this finding was created. Check the Trivy findings' fixed versions before choosing a target.\nCurrent Renovate recommendations: ${process.env.RUNS_URL}`,
                 ['has-cve']);
               continue;
@@ -486,7 +518,7 @@ jobs:
                 `${d.name} ${d.cur} → ${t.version} (${t.type})`,
                 major ? 'Info' : 'Low',
                 [header, '', option(t), '',
-                  major ? 'A major upgrade can contain breaking changes. Plan it.' : 'A minor or patch update is usually safe to apply once the tests pass.'].join('\n'),
+                  major ? 'A major upgrade can contain breaking changes. Plan it.' : 'A minor or patch update is usually safe to apply once the tests pass.', ...detailBlock([t])].join('\n'),
                 `Update \`${d.name}\` in \`${d.file}\` from \`${d.cur}\` to \`${t.version}\`.\nCurrent Renovate recommendations: ${process.env.RUNS_URL}`,
                 [t.type]);
             }
