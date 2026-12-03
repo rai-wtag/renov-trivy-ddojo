@@ -363,6 +363,124 @@ jobs:
           }
           SH
 
+      # Before/after report on the run page: open findings per package before and after this
+      # upload, and which case it is (fixed, partly fixed, moved to maintenance, new CVE, ...).
+      - name: Prepare before/after report
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          cat > "$RUNNER_TEMP/snapshot.mjs" <<'JS'
+          // Reads the open findings of this repo's engagement from DefectDojo (read-only) and writes a
+          // compact snapshot: test title -> [{ name, version, id, severity, file, title }].
+          import fs from 'node:fs';
+          const [outPath] = process.argv.slice(2);
+          const base = `${process.env.DEFECTDOJO_URL.replace(/\/+$/, '')}/api/v2`;
+          const headers = { Authorization: `Token ${process.env.DEFECTDOJO_TOKEN}`, 'ngrok-skip-browser-warning': 'true' };
+          const get = async url => {
+            const res = await fetch(url, { headers });
+            if (!res.ok) throw new Error(`DefectDojo ${res.status} for ${url}: ${await res.text()}`);
+            return res.json();
+          };
+          const all = async url => { const out = []; for (let next = url; next; ) { const p = await get(next); out.push(...p.results); next = p.next; } return out; };
+          const q = encodeURIComponent;
+
+          const snapshot = {};
+          const product = (await get(`${base}/products/?name=${q(process.env.DEFECTDOJO_PRODUCT)}`)).results
+            .find(p => p.name === process.env.DEFECTDOJO_PRODUCT);
+          const engagement = product && (await get(`${base}/engagements/?product=${product.id}&name=${q(process.env.DEFECTDOJO_ENGAGEMENT)}`)).results
+            .find(e => e.name === process.env.DEFECTDOJO_ENGAGEMENT);
+          if (engagement) {
+            for (const test of await all(`${base}/tests/?engagement=${engagement.id}&limit=100`)) {
+              snapshot[test.title] = (await all(`${base}/findings/?test=${test.id}&active=true&limit=500`)).map(f => ({
+                name: f.component_name, version: f.component_version, severity: f.severity, file: f.file_path, title: f.title,
+                id: f.vulnerability_ids?.[0]?.vulnerability_id || f.title,
+              }));
+            }
+          }
+          fs.writeFileSync(outPath, JSON.stringify(snapshot));
+          console.log(`Snapshot: ${Object.entries(snapshot).map(([t, f]) => `${t}: ${f.length}`).join(', ') || 'no engagement yet'}`);
+          JS
+          cat > "$RUNNER_TEMP/changes.mjs" <<'JS'
+          // Compares two DefectDojo snapshots (before / after the upload) and writes a Markdown report:
+          // open findings per test, and per package what changed and which case it is.
+          import fs from 'node:fs';
+          const [beforePath, afterPath] = process.argv.slice(2);
+          const before = JSON.parse(fs.readFileSync(beforePath, 'utf8'));
+          const after = JSON.parse(fs.readFileSync(afterPath, 'utf8'));
+          const TRIVY = 'Trivy CVE Scan';
+          const SHORT = { 'Renovate – minor & patch updates': 'minor & patch', 'Renovate – major upgrades': 'major',
+            'Renovate – upgrade paths for vulnerable packages': 'upgrade paths' };
+
+          // Per package (case-insensitive name): versions, Trivy vulnerability ids, Renovate entries
+          const collect = snap => {
+            const pk = new Map();
+            for (const [test, findings] of Object.entries(snap)) for (const f of findings) {
+              if (!f.name) continue;
+              const key = f.name.toLowerCase().replace(/[-_.]+/g, '-');
+              const p = pk.get(key) || { name: f.name, versions: new Set(), cves: new Set(), renovate: [] };
+              if (f.version) p.versions.add(f.version);
+              if (test === TRIVY) p.cves.add(f.id); else p.renovate.push(`${SHORT[test] || test}: ${f.title}`);
+              pk.set(key, p);
+            }
+            return pk;
+          };
+          const B = collect(before), A = collect(after);
+          const ver = p => p ? [...p.versions].join(', ') || '-' : 'not listed';
+          const ren = p => p?.renovate.length ? p.renovate.map(r => r.split(': ')[0]).join(', ') : '-';
+
+          const CASES = {
+            fixedNewest: '✅ Fully fixed, newest version: nothing left to do',
+            fixedMoved: '✅ Vulnerabilities fixed, newer version exists: moved to normal maintenance',
+            partly: '◐ Partly fixed: some vulnerabilities still open',
+            notFixed: '⏸ Updated, but none of its vulnerabilities is fixed in the new version',
+            newVulnAfterUpdate: '⚠️ Updated, but the new version has other vulnerabilities',
+            newVulnSameVersion: '🆕 New vulnerability published for the same version',
+            worse: '❌ More vulnerabilities than before (e.g. downgrade or revert)',
+            updatedNewest: '✅ Updated to the newest version',
+            updatedBehind: '↗ Updated, a newer version still exists',
+            newRelease: '🆕 A newer version was released',
+            added: '➕ Listed now: new package, or it had nothing open before (e.g. vulnerabilities came back after a revert)',
+            removed: '➖ No longer in the scan (removed, or nothing to report)',
+            vulnWithdrawn: 'ℹ️ Fewer vulnerabilities without a version change (advisory withdrawn or changed)',
+          };
+          const rows = [];
+          for (const key of new Set([...B.keys(), ...A.keys()])) {
+            const b = B.get(key), a = A.get(key);
+            const cb = b?.cves.size || 0, ca = a?.cves.size || 0;
+            const same = b && a && ver(b) === ver(a);
+            const renovateSame = b && a && [...b.renovate].sort().join() === [...a.renovate].sort().join();
+            if (same && cb === ca && renovateSame && [...(b?.cves || [])].every(id => a.cves.has(id))) continue; // unchanged
+            const newIds = [...(a?.cves || [])].filter(id => !b?.cves.has(id));
+            let c;
+            if (!b) c = CASES.added;
+            else if (!a) c = cb ? CASES.fixedNewest : CASES.removed;
+            else if (!same) {
+              if (cb && !ca) c = a.renovate.length ? CASES.fixedMoved : CASES.fixedNewest;
+              // Same number but different vulnerabilities counts as "other vulnerabilities", not "partly fixed"
+              else if (cb && ca) c = ca > cb ? CASES.worse : newIds.length ? CASES.newVulnAfterUpdate : ca < cb ? CASES.partly : CASES.notFixed;
+              else if (!cb && ca) c = CASES.worse;
+              else c = a.renovate.length ? CASES.updatedBehind : CASES.updatedNewest;
+            } else if (ca > cb) c = CASES.newVulnSameVersion;
+            else if (ca < cb) c = CASES.vulnWithdrawn;
+            else c = CASES.newRelease;
+            rows.push({ name: (a || b).name, direct: !!(b?.renovate.length || a?.renovate.length), vb: ver(b), va: ver(a), cb, ca, rb: ren(b), ra: ren(a), c });
+          }
+
+          const out = ['## DefectDojo: before → after this run', ''];
+          out.push('| Test | Open before | Open after |', '|---|---|---|');
+          for (const t of new Set([...Object.keys(before), ...Object.keys(after)]))
+            out.push(`| ${t} | ${before[t]?.length ?? 0} | ${after[t]?.length ?? 0} |`);
+          const table = list => ['| Package | Version before → after | Trivy findings before → after | Renovate test before → after | What happened |',
+            '|---|---|---|---|---|', ...list.map(r => `| \`${r.name}\` | ${r.vb} → ${r.va} | ${r.cb} → ${r.ca} | ${r.rb} → ${r.ra} | ${r.c} |`)];
+          const direct = rows.filter(r => r.direct), sub = rows.filter(r => !r.direct);
+          out.push('', `### Packages you depend on directly (${direct.length} changed)`, '');
+          out.push(...(direct.length ? table(direct) : ['No changes.']));
+          out.push('', `<details><summary>Sub-dependencies (${sub.length} changed)</summary>`, '');
+          out.push(...(sub.length ? table(sub) : ['No changes.']), '', '</details>', '');
+          console.log(out.join('\n'));
+          if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.join('\n') + '\n');
+          JS
+          node "$RUNNER_TEMP/snapshot.mjs" "$RUNNER_TEMP/before.json"
+
       # Trivy goes first: its test id is needed for the links in the Renovate findings.
       - name: Upload Trivy report to DefectDojo
         id: trivy_upload
@@ -545,3 +663,9 @@ jobs:
           upload reports/renovate-minor-patch.json "Generic Findings Import" "Renovate – minor & patch updates" file_path
           upload reports/renovate-major.json "Generic Findings Import" "Renovate – major upgrades"
           upload reports/renovate-upgrade-path.json "Generic Findings Import" "Renovate – upgrade paths for vulnerable packages"
+
+      - name: Before/after report
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          node "$RUNNER_TEMP/snapshot.mjs" "$RUNNER_TEMP/after.json"
+          node "$RUNNER_TEMP/changes.mjs" "$RUNNER_TEMP/before.json" "$RUNNER_TEMP/after.json"
