@@ -49,6 +49,9 @@ env:
   # Report-only by default. Set e.g. CRITICAL or CRITICAL,HIGH to fail the build
   # on vulnerabilities that already have a fix.
   FAIL_ON_SEVERITY: ""
+  # Before/after table per package on the run page (reads DefectDojo before and after the
+  # upload). Set to "false" to switch it off; everything else keeps working.
+  BEFORE_AFTER_REPORT: "true"
 
 jobs:
   trivy:
@@ -366,7 +369,7 @@ jobs:
       # Before/after report on the run page: open findings per package before and after this
       # upload, and which case it is (fixed, partly fixed, moved to maintenance, new CVE, ...).
       - name: Prepare before/after report
-        if: steps.secrets.outputs.ok == 'true'
+        if: steps.secrets.outputs.ok == 'true' && env.BEFORE_AFTER_REPORT == 'true'
         run: |
           cat > "$RUNNER_TEMP/snapshot.mjs" <<'JS'
           // Reads the open findings of this repo's engagement from DefectDojo (read-only) and writes a
@@ -665,7 +668,7 @@ jobs:
           upload reports/renovate-upgrade-path.json "Generic Findings Import" "Renovate – upgrade paths for vulnerable packages"
 
       - name: Before/after report
-        if: steps.secrets.outputs.ok == 'true'
+        if: steps.secrets.outputs.ok == 'true' && env.BEFORE_AFTER_REPORT == 'true'
         run: |
           node "$RUNNER_TEMP/snapshot.mjs" "$RUNNER_TEMP/after.json"
           node "$RUNNER_TEMP/changes.mjs" "$RUNNER_TEMP/before.json" "$RUNNER_TEMP/after.json"
