@@ -7,10 +7,16 @@
   "packageRules": [
     {
       "matchUpdateTypes": [
-        "minor",
+        "minor"
+      ],
+      "groupName": "minor updates"
+    },
+    {
+      "matchUpdateTypes": [
         "patch"
       ],
-      "groupName": "all non-major dependencies"
+      "groupName": "patch updates"
     }
-  ]
+  ],
+  "separateMinorPatch": true
 }

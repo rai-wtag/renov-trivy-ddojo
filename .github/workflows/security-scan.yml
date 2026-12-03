@@ -52,6 +52,13 @@ env:
   # Before/after table per package on the run page (reads DefectDojo before and after the
   # upload). Set to "false" to switch it off; everything else keeps working.
   BEFORE_AFTER_REPORT: "true"
+  # DefectDojo test per Renovate update type. Give two types the same name to merge them into
+  # one test (e.g. patch and minor both "Renovate – minor & patch updates").
+  RENOVATE_TEST_PATCH: "Renovate – patch updates"
+  RENOVATE_TEST_MINOR: "Renovate – minor updates"
+  RENOVATE_TEST_MAJOR: "Renovate – major upgrades"
+  # Packages with open Trivy vulnerabilities: their update options, no deadline of their own.
+  RENOVATE_TEST_UPGRADE_PATHS: "Renovate – upgrade paths for vulnerable packages"
 
 jobs:
   trivy:
@@ -264,7 +271,8 @@ jobs:
   #   Asset <repo>  (Organization "Pilot")
   #   └── Engagement "Continuous Dependency Audit"
   #       ├── Test "Trivy CVE Scan"                       (Trivy Scan)
-  #       ├── Test "Renovate – minor & patch updates"     (Generic, grouped per manifest; Low)
+  #       ├── Test "Renovate – patch updates"             (Generic, grouped per manifest; Low)
+  #       ├── Test "Renovate – minor updates"             (Generic, grouped per manifest; Low)
   #       ├── Test "Renovate – major upgrades"            (Generic; Info)
   #       └── Test "Renovate – upgrade paths for vulnerable packages"   (Generic; Info, no SLA)
   #
@@ -275,6 +283,9 @@ jobs:
   # Now: one finding per package ("lodash 4.17.15 → 4.17.23 (minor)"), grouped per manifest
   # with DefectDojo finding groups. When a newer target appears the finding is replaced, but
   # its date is carried over from the first detection, so the SLA keeps counting.
+  # Why "upgrade paths" exists: a vulnerable package must be fixed in Trivy, but the developer
+  # still needs to know which newer versions exist; this test shows those versions without
+  # giving the same package a second task and deadline.
   # One package, one place: a dependency with open Trivy CVEs gets NO minor/patch/major task.
   # Trivy owns its CVEs (with SLA); Renovate adds one Info finding with the upgrade paths.
   # Matching is by (ecosystem, folder, normalised name). A missed match can only cause a
@@ -411,6 +422,7 @@ jobs:
           const after = JSON.parse(fs.readFileSync(afterPath, 'utf8'));
           const TRIVY = 'Trivy CVE Scan';
           const SHORT = { 'Renovate – minor & patch updates': 'minor & patch', 'Renovate – major upgrades': 'major',
+            'Renovate – patch updates': 'patch', 'Renovate – minor updates': 'minor',
             'Renovate – upgrade paths for vulnerable packages': 'upgrade paths' };
 
           // Per package (case-insensitive name): versions, Trivy vulnerability ids, Renovate entries
@@ -421,7 +433,7 @@ jobs:
               const key = f.name.toLowerCase().replace(/[-_.]+/g, '-');
               const p = pk.get(key) || { name: f.name, versions: new Set(), cves: new Set(), renovate: [] };
               if (f.version) p.versions.add(f.version);
-              if (test === TRIVY) p.cves.add(f.id); else p.renovate.push(`${SHORT[test] || test}: ${f.title}`);
+              if (test === TRIVY) p.cves.add(f.id); else p.renovate.push(`${SHORT[test] || test.replace(/^Renovate – /, '')}: ${f.title}`);
               pk.set(key, p);
             }
             return pk;
@@ -533,7 +545,7 @@ jobs:
 
           // First-detection dates of earlier Renovate findings (open and closed), so a finding
           // that is replaced because a newer target version appeared keeps its original date.
-          const BUCKETS = ['upgrade-path', 'major', 'minor-patch'];
+          const BUCKETS = ['upgrade-path', 'major', 'minor', 'patch'];
           const firstSeen = {};
           let next = `${url}/api/v2/findings/?product_name=${encodeURIComponent(process.env.DEFECTDOJO_PRODUCT)}&tags=renovate&limit=500`;
           while (next) {
@@ -541,14 +553,14 @@ jobs:
             if (!res.ok) throw new Error(`DefectDojo findings lookup failed: ${res.status} ${await res.text()}`);
             const page = await res.json();
             for (const f of page.results) {
-              const bucket = BUCKETS.find(b => f.tags.includes(b)) || 'minor-patch';
+              const bucket = BUCKETS.find(b => f.tags.includes(b)) || 'minor';
               const key = [f.file_path, f.component_name, f.component_version, bucket].join('|');
               if (!firstSeen[key] || f.date < firstSeen[key]) firstSeen[key] = f.date;
             }
             next = page.next;
           }
 
-          // Collect one entry per (manifest, dependency, current version): newest minor/patch and major target.
+          // Collect one entry per (manifest, dependency, current version): newest patch, minor and major target.
           // Package facts Renovate reports per dependency (release dates, dependency type, links).
           // Renovate gives no written reason for an update and fetches release notes only for PRs.
           const info = new Map();
@@ -570,14 +582,18 @@ jobs:
                 if (!name || !cur || !target) continue;
                 const id = [u.packageFile, name, cur].join('|');
                 const d = deps.get(id) || { name, cur, file: u.packageFile, source: u.datasource, targets: {} };
-                const kind = u.updateType === 'major' ? 'major' : 'minorPatch';
+                // Other non-major update types (pin, digest, ...) are treated as minor
+                const kind = ['major', 'minor', 'patch'].includes(u.updateType) ? u.updateType : 'minor';
                 if (!d.targets[kind]) d.targets[kind] = { version: target, type: u.updateType || 'update', security };
                 deps.set(id, d);
               }
             }
           }
 
-          const out = { 'minor-patch': [], major: [], 'upgrade-path': [] };
+          const TESTS = { patch: process.env.RENOVATE_TEST_PATCH, minor: process.env.RENOVATE_TEST_MINOR,
+            major: process.env.RENOVATE_TEST_MAJOR, 'upgrade-path': process.env.RENOVATE_TEST_UPGRADE_PATHS };
+          // One list per DefectDojo test; types that share a test name end up in the same list.
+          const out = Object.fromEntries(Object.values(TESTS).map(t => [t, []]));
           for (const d of deps.values()) {
             const eco = RENOVATE_ECO[d.source];
             const trivy = eco ? cves.get(matchKey(eco, d.file, d.name)) : undefined;
@@ -588,7 +604,7 @@ jobs:
             };
             const finding = (bucket, title, severity, description, mitigation, tags) => {
               const key = [d.file, d.name, d.cur, bucket].join('|');
-              out[bucket].push({ ...base, title, severity, description, mitigation,
+              out[TESTS[bucket]].push({ ...base, title, severity, description, mitigation,
                 date: firstSeen[key] || today, unique_id_from_tool: `renovate:${key}:${title}`, tags: ['renovate', bucket, ...tags] });
             };
             // Plain Markdown (bold, code, bullet lists): DefectDojo renders tables without borders,
@@ -601,7 +617,7 @@ jobs:
               const released = day(pkg.updates[t.version]?.releaseTimestamp);
               return `- ${KIND[t.type] || t.type} → **\`${t.version}\`**${released ? ` (released ${released})` : ''}${t.security ? ' (security)' : ''}`;
             };
-            const targets = [d.targets.minorPatch, d.targets.major].filter(Boolean);
+            const targets = [d.targets.patch, d.targets.minor, d.targets.major].filter(Boolean);
             // Only values that never change for this version pair: the description is part of
             // the finding's identity in DefectDojo, so changing values would replace the finding.
             const DEP_TYPE = { dependencies: 'runtime dependency', dependency: 'runtime dependency', devDependency: 'development dependency', devDependencies: 'development dependency',
@@ -633,21 +649,29 @@ jobs:
                 ['has-cve']);
               continue;
             }
+            const ADVICE = { major: 'A major upgrade can contain breaking changes. Plan it.',
+              minor: 'A minor update adds features but should stay compatible. Usually safe once the tests pass.',
+              patch: 'A patch update only contains fixes. Usually safe once the tests pass.' };
             for (const t of targets) {
-              const major = t.type === 'major';
-              finding(major ? 'major' : 'minor-patch',
+              const bucket = ['major', 'minor', 'patch'].includes(t.type) ? t.type : 'minor';
+              finding(bucket,
                 `${d.name} ${d.cur} → ${t.version} (${t.type})`,
-                major ? 'Info' : 'Low',
-                [header, '', option(t), '',
-                  major ? 'A major upgrade can contain breaking changes. Plan it.' : 'A minor or patch update is usually safe to apply once the tests pass.', ...detailBlock([t])].join('\n'),
+                bucket === 'major' ? 'Info' : 'Low',
+                [header, '', option(t), '', ADVICE[bucket], ...detailBlock([t])].join('\n'),
                 `Update \`${d.name}\` in \`${d.file}\` from \`${d.cur}\` to \`${t.version}\`.\nCurrent Renovate recommendations: ${process.env.RUNS_URL}`,
                 [t.type]);
             }
           }
-          for (const [bucket, findings] of Object.entries(out))
-            fs.writeFileSync(`${outDir}/renovate-${bucket}.json`, JSON.stringify({ findings }, null, 2));
-          const summary = `Renovate → DefectDojo: ${out['minor-patch'].length} minor/patch, ${out.major.length} major, ` +
-            `${out['upgrade-path'].length} upgrade paths for packages with Trivy CVEs`;
+          // One file per test (also when empty, so the reimport closes findings that are gone) and
+          // a list of the uploads to do. Tests with patch or minor updates are grouped per file.
+          const uploads = Object.entries(out).map(([title, findings], i) => {
+            const file = `${outDir}/renovate-test-${i + 1}.json`;
+            fs.writeFileSync(file, JSON.stringify({ findings }, null, 2));
+            const groupBy = ['patch', 'minor'].some(b => TESTS[b] === title) ? 'file_path' : '';
+            return [file, title, groupBy].join('\t');
+          });
+          fs.writeFileSync(`${outDir}/renovate-uploads.tsv`, uploads.join('\n') + '\n');
+          const summary = `Renovate → DefectDojo: ${Object.entries(out).map(([t, f]) => `${t}: ${f.length}`).join(', ')}`;
           console.log(summary);
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${summary}\n`);
           JS
@@ -663,9 +687,10 @@ jobs:
             exit 0
           fi
           . "$RUNNER_TEMP/defectdojo-upload.sh"
-          upload reports/renovate-minor-patch.json "Generic Findings Import" "Renovate – minor & patch updates" file_path
-          upload reports/renovate-major.json "Generic Findings Import" "Renovate – major upgrades"
-          upload reports/renovate-upgrade-path.json "Generic Findings Import" "Renovate – upgrade paths for vulnerable packages"
+          # One reimport per DefectDojo test, as listed by the conversion step
+          while IFS=$'\t' read -r file title group_by; do
+            upload "$file" "Generic Findings Import" "$title" $group_by
+          done < reports/renovate-uploads.tsv
 
       - name: Before/after report
         if: steps.secrets.outputs.ok == 'true' && env.BEFORE_AFTER_REPORT == 'true'
