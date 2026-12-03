@@ -266,10 +266,20 @@ jobs:
       DEFECTDOJO_PRODUCT_TYPE: Pilot
       DEFECTDOJO_PRODUCT: ${{ github.event.repository.name }}
     steps:
-      - name: Download reports
+      # Finding: without `name`, download-artifact puts a single artifact directly into `path`
+      # but several artifacts into `path/<name>/`, so the report path changed when the OSV job
+      # was removed. Download each report by name into a fixed folder instead.
+      - name: Download Trivy report
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: reports
+          name: trivy-report
+          path: reports/trivy-report
+
+      # - name: Download OSV-Scanner report
+      #   uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      #   with:
+      #     name: osv-report
+      #     path: reports/osv-report
 
       # Tried: plain `curl -X POST` without --fail. Dropped: a 401/500 or an ngrok error
       # page still exited 0, so the step was green although nothing was uploaded.
@@ -280,7 +290,8 @@ jobs:
             exit 0
           fi
           upload() { # <report> <scan type> <engagement>
-            [ -s "$1" ] || { echo "Skipping $2: $1 not found"; return 0; }
+            # A missing report is an error: a green job must mean the findings were uploaded
+            [ -s "$1" ] || { echo "::error::$2 report $1 not found"; return 1; }
             echo "Uploading $1 as '$2'"
             resp=$(curl --fail-with-body -sS --retry 3 --retry-all-errors --max-time 120 \
               -X POST "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/" \
