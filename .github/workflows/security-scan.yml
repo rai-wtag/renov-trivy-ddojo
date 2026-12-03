@@ -254,9 +254,25 @@ jobs:
       #     credentials_json: ${{ secrets.GCS_SA_KEY }}
       # - run: gsutil cp renovate-report.json gs://<bucket>/<repo>/renovate-report.json
 
-  # Sends the Trivy report to DefectDojo. Skipped on pull requests.
+  # Sends Trivy CVEs and Renovate updates to DefectDojo, always via reimport so each run
+  # updates the same tests. Skipped on pull requests.
+  #
+  #   Asset <repo>  (Organization "Pilot")
+  #   └── Engagement "Continuous Dependency Audit"
+  #       ├── Test "Trivy CVE Scan"                       (Trivy Scan)
+  #       ├── Test "Renovate – minor & patch updates"     (Generic Findings Import, grouped per manifest)
+  #       └── Test "Renovate – major upgrades"            (Generic Findings Import)
+  #
+  # Tried (rai-wtag/renov-to-defectdojo): ONE finding for all minor/patch updates with a table
+  # in the description. Dropped: DefectDojo identifies Generic findings by title + description
+  # and never rewrites a stored finding on reimport, so the finding was closed and re-created
+  # whenever any package got a new release, and its 120-day SLA restarted every time.
+  # Now: one finding per package ("lodash 4.17.15 → 4.17.23 (minor)"), grouped per manifest
+  # with DefectDojo finding groups. When a newer target appears the finding is replaced, but
+  # its date is carried over from the first detection, so the SLA keeps counting.
+  # Renovate's security-fix updates ([SECURITY] PRs) are left out: Trivy already reports them.
   defectdojo:
-    needs: [trivy]   # [trivy, osv-scanner] when the osv-scanner job is enabled
+    needs: [trivy, renovate]   # add osv-scanner when that job is enabled
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.trivy.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -265,6 +281,9 @@ jobs:
       DEFECTDOJO_TOKEN: ${{ secrets.DEFECTDOJO_TOKEN }}
       DEFECTDOJO_PRODUCT_TYPE: Pilot
       DEFECTDOJO_PRODUCT: ${{ github.event.repository.name }}
+      DEFECTDOJO_ENGAGEMENT: Continuous Dependency Audit
+      RENOVATE_RESULT: ${{ needs.renovate.result }}
+      RUNS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/security-scan.yml
     steps:
       # Finding: without `name`, download-artifact puts a single artifact directly into `path`
       # but several artifacts into `path/<name>/`, so the report path changed when the OSV job
@@ -275,24 +294,111 @@ jobs:
           name: trivy-report
           path: reports/trivy-report
 
+      - name: Download Renovate report
+        if: env.RENOVATE_RESULT == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: renovate-report
+          path: reports/renovate-report
+
       # - name: Download OSV-Scanner report
       #   uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       #   with:
       #     name: osv-report
       #     path: reports/osv-report
 
-      # Tried: plain `curl -X POST` without --fail. Dropped: a 401/500 or an ngrok error
-      # page still exited 0, so the step was green although nothing was uploaded.
-      - name: Upload to DefectDojo
+      - name: Check DefectDojo secrets
+        id: secrets
         run: |
           if [ -z "$DEFECTDOJO_URL" ] || [ -z "$DEFECTDOJO_TOKEN" ]; then
             echo "::warning::DEFECTDOJO_URL / DEFECTDOJO_TOKEN not set, skipping DefectDojo upload"
-            exit 0
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
-          upload() { # <report> <scan type> <engagement>
+
+      # Converts the Renovate report into two DefectDojo "Generic Findings Import" files.
+      - name: Convert Renovate report
+        if: steps.secrets.outputs.ok == 'true' && env.RENOVATE_RESULT == 'success'
+        run: |
+          cat > "$RUNNER_TEMP/renovate-to-defectdojo.mjs" <<'JS'
+          import fs from 'node:fs';
+          const [reportPath, minorOut, majorOut] = process.argv.slice(2);
+          const url = process.env.DEFECTDOJO_URL.replace(/\/+$/, '');
+          const headers = { Authorization: `Token ${process.env.DEFECTDOJO_TOKEN}`, 'ngrok-skip-browser-warning': 'true' };
+          const today = new Date().toISOString().slice(0, 10);
+
+          // First-detection dates of earlier Renovate findings (open and closed), so a finding
+          // that is replaced because a newer target version appeared keeps its original date.
+          const firstSeen = {};
+          let next = `${url}/api/v2/findings/?product_name=${encodeURIComponent(process.env.DEFECTDOJO_PRODUCT)}&tags=renovate&limit=500`;
+          while (next) {
+            const res = await fetch(next, { headers });
+            if (!res.ok) throw new Error(`DefectDojo findings lookup failed: ${res.status} ${await res.text()}`);
+            const page = await res.json();
+            for (const f of page.results) {
+              const bucket = f.tags.includes('major') ? 'major' : 'minor-patch';
+              const key = [f.file_path, f.component_name, f.component_version, bucket].join('|');
+              if (!firstSeen[key] || f.date < firstSeen[key]) firstSeen[key] = f.date;
+            }
+            next = page.next;
+          }
+
+          const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+          const out = { 'minor-patch': new Map(), major: new Map() };
+          let securitySkipped = 0;
+          for (const repo of Object.values(report.repositories || {})) {
+            for (const branch of repo.branches || []) {
+              const security = /\[SECURITY\]/.test(branch.prTitle || '') || /-vulnerability$/.test(branch.branchName || '');
+              for (const u of branch.upgrades || []) {
+                if (security) { securitySkipped++; continue; }
+                const dep = u.depName || u.packageName, cur = u.currentVersion || u.currentValue, target = u.newVersion || u.newValue;
+                if (!dep || !cur || !target) continue;
+                const type = u.updateType || 'update';
+                const bucket = type === 'major' ? 'major' : 'minor-patch';
+                const key = [u.packageFile, dep, cur, bucket].join('|');
+                if (out[bucket].has(key)) continue;
+                out[bucket].set(key, {
+                  title: `${dep} ${cur} → ${target} (${type})`,
+                  date: firstSeen[key] || today,
+                  severity: bucket === 'major' ? 'Info' : 'Low',
+                  description: [
+                    `| Package | Manifest | Source | Current | Recommended | Update type |`,
+                    `|---|---|---|---|---|---|`,
+                    `| \`${dep}\` | \`${u.packageFile}\` | ${u.datasource || '-'} | \`${cur}\` | \`${target}\` | ${type} |`,
+                    '',
+                    bucket === 'major' ? 'Major upgrade: may contain breaking changes, plan it.' : 'Minor/patch update: usually safe to apply after CI passes.',
+                  ].join('\n'),
+                  mitigation: `Update \`${dep}\` in \`${u.packageFile}\` from \`${cur}\` to \`${target}\`.\nCurrent Renovate recommendations: ${process.env.RUNS_URL}`,
+                  component_name: dep,
+                  component_version: cur,
+                  file_path: u.packageFile,
+                  unique_id_from_tool: `renovate:${key}:${target}`,
+                  static_finding: true,
+                  dynamic_finding: false,
+                  tags: ['renovate', bucket, type],
+                });
+              }
+            }
+          }
+          fs.writeFileSync(minorOut, JSON.stringify({ findings: [...out['minor-patch'].values()] }, null, 2));
+          fs.writeFileSync(majorOut, JSON.stringify({ findings: [...out.major.values()] }, null, 2));
+          const summary = `Renovate → DefectDojo: ${out['minor-patch'].size} minor/patch, ${out.major.size} major, ${securitySkipped} security-fix updates left to Trivy`;
+          console.log(summary);
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${summary}\n`);
+          JS
+          node "$RUNNER_TEMP/renovate-to-defectdojo.mjs" reports/renovate-report/renovate-report.json \
+            reports/renovate-minor-patch.json reports/renovate-major.json
+
+      # Tried: plain `curl -X POST` without --fail. Dropped: a 401/500 or an ngrok error
+      # page still exited 0, so the step was green although nothing was uploaded.
+      - name: Upload to DefectDojo
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          upload() { # <report> <scan type> <test title> [group_by]
             # A missing report is an error: a green job must mean the findings were uploaded
-            [ -s "$1" ] || { echo "::error::$2 report $1 not found"; return 1; }
-            echo "Uploading $1 as '$2'"
+            [ -s "$1" ] || { echo "::error::$3 report $1 not found"; return 1; }
+            echo "Reimporting $1 into '$3'"
             resp=$(curl --fail-with-body -sS --retry 3 --retry-all-errors --max-time 120 \
               -X POST "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/" \
               -H "Authorization: Token $DEFECTDOJO_TOKEN" \
@@ -300,15 +406,24 @@ jobs:
               -F "scan_type=$2" -F "file=@$1" \
               -F "product_type_name=$DEFECTDOJO_PRODUCT_TYPE" \
               -F "product_name=$DEFECTDOJO_PRODUCT" \
-              -F "engagement_name=$3" \
+              -F "engagement_name=$DEFECTDOJO_ENGAGEMENT" \
+              -F "engagement_end_date=$(date -d '+1 year' +%F)" \
+              -F "test_title=$3" \
+              ${4:+-F "group_by=$4"} \
               -F "auto_create_context=true" \
               -F "active=true" -F "verified=false" -F "close_old_findings=true" \
               -F "branch_tag=$GITHUB_REF_NAME" -F "commit_hash=$GITHUB_SHA" -F "build_id=$GITHUB_RUN_ID") \
-              || { echo "::error::DefectDojo upload of $2 failed: $resp"; return 1; }
+              || { echo "::error::DefectDojo reimport into '$3' failed: $resp"; return 1; }
             test_id=$(node -e 'const r=JSON.parse(process.argv[1]); const id=r.test_id||r.test; if(!id) process.exit(1); console.log(id)' "$resp") \
-              || { echo "::error::Unexpected DefectDojo response for $2: $resp"; return 1; }
-            echo "DefectDojo accepted $2 (test id $test_id)"
-            echo "- DefectDojo: $2 → test $test_id" >> "$GITHUB_STEP_SUMMARY"
+              || { echo "::error::Unexpected DefectDojo response for '$3': $resp"; return 1; }
+            echo "DefectDojo accepted '$3' (test id $test_id)"
+            echo "- DefectDojo: $3 → test $test_id" >> "$GITHUB_STEP_SUMMARY"
           }
-          upload reports/trivy-report/trivy-report.json "Trivy Scan" "Trivy"
-          # upload reports/osv-report/osv-report.json "OSV Scan" "OSV-Scanner"
+          upload reports/trivy-report/trivy-report.json "Trivy Scan" "Trivy CVE Scan"
+          if [ "$RENOVATE_RESULT" = "success" ]; then
+            upload reports/renovate-minor-patch.json "Generic Findings Import" "Renovate – minor & patch updates" file_path
+            upload reports/renovate-major.json "Generic Findings Import" "Renovate – major upgrades"
+          else
+            echo "::warning::Renovate job did not succeed ($RENOVATE_RESULT); Renovate findings not updated in DefectDojo"
+          fi
+          # upload reports/osv-report/osv-report.json "OSV Scan" "OSV Scan"
