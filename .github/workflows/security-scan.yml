@@ -323,9 +323,61 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Tried: plain `curl -X POST` without --fail. Dropped: a 401/500 or an ngrok error
+      # page still exited 0, so the step was green although nothing was uploaded.
+      - name: Prepare DefectDojo upload helper
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          cat > "$RUNNER_TEMP/defectdojo-upload.sh" <<'SH'
+          upload() { # <report> <scan type> <test title> [group_by]
+            # A missing report is an error: a green job must mean the findings were uploaded
+            [ -s "$1" ] || { echo "::error::$3 report $1 not found"; return 1; }
+            echo "Reimporting $1 into '$3'"
+            resp=$(curl --fail-with-body -sS --retry 3 --retry-all-errors --max-time 120 \
+              -X POST "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/" \
+              -H "Authorization: Token $DEFECTDOJO_TOKEN" \
+              -H "ngrok-skip-browser-warning: true" \
+              -F "scan_type=$2" -F "file=@$1" \
+              -F "product_type_name=$DEFECTDOJO_PRODUCT_TYPE" \
+              -F "product_name=$DEFECTDOJO_PRODUCT" \
+              -F "engagement_name=$DEFECTDOJO_ENGAGEMENT" \
+              -F "engagement_end_date=$(date -d '+1 year' +%F)" \
+              -F "test_title=$3" \
+              ${4:+-F "group_by=$4"} \
+              -F "auto_create_context=true" \
+              -F "active=true" -F "verified=false" -F "close_old_findings=true" \
+              -F "branch_tag=$GITHUB_REF_NAME" -F "commit_hash=$GITHUB_SHA" -F "build_id=$GITHUB_RUN_ID") \
+              || { echo "::error::DefectDojo reimport into '$3' failed: $resp"; return 1; }
+            test_id=$(node -e 'const r=JSON.parse(process.argv[1]); const id=r.test_id||r.test; if(!id) process.exit(1); console.log(id)' "$resp") \
+              || { echo "::error::Unexpected DefectDojo response for '$3': $resp"; return 1; }
+            # DefectDojo's own counts for the test after this reimport, and what this run changed
+            stats=$(node -e '
+              const s = JSON.parse(process.argv[1]).statistics || {};
+              const a = s.after?.total || {}, d = s.delta || {};
+              const n = k => d[k]?.total?.total ?? "?";
+              console.log(`active ${a.active ?? "?"}, duplicates ${a.duplicate ?? "?"}, mitigated ${a.is_mitigated ?? "?"} | this run: created ${n("created")}, closed ${n("closed")}, reactivated ${n("reactivated")}, untouched ${n("untouched")}`);
+            ' "$resp")
+            echo "DefectDojo accepted '$3' (test id $test_id): $stats"
+            echo "- DefectDojo: $3 → test $test_id ($stats)" >> "$GITHUB_STEP_SUMMARY"
+            UPLOADED_TEST_ID=$test_id
+          }
+          SH
+
+      # Trivy goes first: its test id is needed for the links in the Renovate findings.
+      - name: Upload Trivy report to DefectDojo
+        id: trivy_upload
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          . "$RUNNER_TEMP/defectdojo-upload.sh"
+          upload reports/trivy-report/trivy-report.json "Trivy Scan" "Trivy CVE Scan"
+          echo "test_id=$UPLOADED_TEST_ID" >> "$GITHUB_OUTPUT"
+          # upload reports/osv-report/osv-report.json "OSV Scan" "OSV Scan"
+
       # Converts the Renovate report into two DefectDojo "Generic Findings Import" files.
       - name: Convert Renovate report
         if: steps.secrets.outputs.ok == 'true' && env.RENOVATE_RESULT == 'success'
+        env:
+          TRIVY_TEST_ID: ${{ steps.trivy_upload.outputs.test_id }}
         run: |
           cat > "$RUNNER_TEMP/renovate-to-defectdojo.mjs" <<'JS'
           import fs from 'node:fs';
@@ -348,13 +400,13 @@ jobs:
           const dir = p => (p || '').includes('/') ? p.slice(0, p.lastIndexOf('/')) : '.';
           const matchKey = (eco, file, name) => [eco, dir(file), norm(eco, name)].join('|');
 
-          const cves = new Map(); // matchKey -> number of Trivy vulnerabilities
+          const cves = new Map(); // matchKey -> { count, pkg } of Trivy vulnerabilities
           for (const r of JSON.parse(fs.readFileSync(trivyPath, 'utf8')).Results || []) {
             const eco = TRIVY_ECO[r.Type];
             if (!eco) continue;
             for (const v of r.Vulnerabilities || []) {
               const k = matchKey(eco, r.Target, v.PkgName);
-              cves.set(k, (cves.get(k) || 0) + 1);
+              cves.set(k, { count: (cves.get(k)?.count || 0) + 1, pkg: v.PkgName });
             }
           }
 
@@ -395,7 +447,8 @@ jobs:
           const out = { 'minor-patch': [], major: [], 'upgrade-path': [] };
           for (const d of deps.values()) {
             const eco = RENOVATE_ECO[d.source];
-            const cveCount = eco ? cves.get(matchKey(eco, d.file, d.name)) || 0 : 0;
+            const trivy = eco ? cves.get(matchKey(eco, d.file, d.name)) : undefined;
+            const cveCount = trivy?.count || 0;
             const base = {
               component_name: d.name, component_version: d.cur, file_path: d.file,
               static_finding: true, dynamic_finding: false,
@@ -419,6 +472,8 @@ jobs:
                 'Info',
                 [header, '',
                   '**This package has known vulnerabilities.** They are listed in the "Trivy CVE Scan" test, with the version that fixes each one.', '',
+                  // Relative link: works whether DefectDojo is opened via its own host or a tunnel.
+                  ...(process.env.TRIVY_TEST_ID ? [`[➜ Show the open Trivy findings for ${trivy.pkg}](/finding/open?test=${process.env.TRIVY_TEST_ID}&component_name=${encodeURIComponent(trivy.pkg)})`, ''] : []),
                   '**Newer versions you can move to:**', ...targets.map(option), '',
                   'Work on the Trivy findings; use this list to choose the target version.'].join('\n'),
                 `${cveCount} open Trivy findings for \`${d.name}\` when this finding was created. Check the Trivy findings' fixed versions before choosing a target.\nCurrent Renovate recommendations: ${process.env.RUNS_URL}`,
@@ -446,48 +501,15 @@ jobs:
           node "$RUNNER_TEMP/renovate-to-defectdojo.mjs" reports/renovate-report/renovate-report.json \
             reports/trivy-report/trivy-report.json reports
 
-      # Tried: plain `curl -X POST` without --fail. Dropped: a 401/500 or an ngrok error
-      # page still exited 0, so the step was green although nothing was uploaded.
-      - name: Upload to DefectDojo
+
+      - name: Upload Renovate reports to DefectDojo
         if: steps.secrets.outputs.ok == 'true'
         run: |
-          upload() { # <report> <scan type> <test title> [group_by]
-            # A missing report is an error: a green job must mean the findings were uploaded
-            [ -s "$1" ] || { echo "::error::$3 report $1 not found"; return 1; }
-            echo "Reimporting $1 into '$3'"
-            resp=$(curl --fail-with-body -sS --retry 3 --retry-all-errors --max-time 120 \
-              -X POST "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/" \
-              -H "Authorization: Token $DEFECTDOJO_TOKEN" \
-              -H "ngrok-skip-browser-warning: true" \
-              -F "scan_type=$2" -F "file=@$1" \
-              -F "product_type_name=$DEFECTDOJO_PRODUCT_TYPE" \
-              -F "product_name=$DEFECTDOJO_PRODUCT" \
-              -F "engagement_name=$DEFECTDOJO_ENGAGEMENT" \
-              -F "engagement_end_date=$(date -d '+1 year' +%F)" \
-              -F "test_title=$3" \
-              ${4:+-F "group_by=$4"} \
-              -F "auto_create_context=true" \
-              -F "active=true" -F "verified=false" -F "close_old_findings=true" \
-              -F "branch_tag=$GITHUB_REF_NAME" -F "commit_hash=$GITHUB_SHA" -F "build_id=$GITHUB_RUN_ID") \
-              || { echo "::error::DefectDojo reimport into '$3' failed: $resp"; return 1; }
-            test_id=$(node -e 'const r=JSON.parse(process.argv[1]); const id=r.test_id||r.test; if(!id) process.exit(1); console.log(id)' "$resp") \
-              || { echo "::error::Unexpected DefectDojo response for '$3': $resp"; return 1; }
-            # DefectDojo's own counts for the test after this reimport, and what this run changed
-            stats=$(node -e '
-              const s = JSON.parse(process.argv[1]).statistics || {};
-              const a = s.after?.total || {}, d = s.delta || {};
-              const n = k => d[k]?.total?.total ?? "?";
-              console.log(`active ${a.active ?? "?"}, duplicates ${a.duplicate ?? "?"}, mitigated ${a.is_mitigated ?? "?"} | this run: created ${n("created")}, closed ${n("closed")}, reactivated ${n("reactivated")}, untouched ${n("untouched")}`);
-            ' "$resp")
-            echo "DefectDojo accepted '$3' (test id $test_id): $stats"
-            echo "- DefectDojo: $3 → test $test_id ($stats)" >> "$GITHUB_STEP_SUMMARY"
-          }
-          upload reports/trivy-report/trivy-report.json "Trivy Scan" "Trivy CVE Scan"
-          if [ "$RENOVATE_RESULT" = "success" ]; then
-            upload reports/renovate-minor-patch.json "Generic Findings Import" "Renovate – minor & patch updates" file_path
-            upload reports/renovate-major.json "Generic Findings Import" "Renovate – major upgrades"
-            upload reports/renovate-upgrade-path.json "Generic Findings Import" "Renovate – upgrade paths for vulnerable packages"
-          else
+          if [ "$RENOVATE_RESULT" != "success" ]; then
             echo "::warning::Renovate job did not succeed ($RENOVATE_RESULT); Renovate findings not updated in DefectDojo"
+            exit 0
           fi
-          # upload reports/osv-report/osv-report.json "OSV Scan" "OSV Scan"
+          . "$RUNNER_TEMP/defectdojo-upload.sh"
+          upload reports/renovate-minor-patch.json "Generic Findings Import" "Renovate – minor & patch updates" file_path
+          upload reports/renovate-major.json "Generic Findings Import" "Renovate – major upgrades"
+          upload reports/renovate-upgrade-path.json "Generic Findings Import" "Renovate – upgrade paths for vulnerable packages"
