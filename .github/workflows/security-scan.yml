@@ -7,8 +7,11 @@
 # Findings so far (pilot, Dec 2026):
 # - Commit your lockfiles. Trivy only reads them; nothing is installed in CI
 #   (WellDev Coding Practices: CI never resolves dependency versions dynamically).
-# - Trivy resolves pom.xml sub-dependencies from Maven Central, which can rate-limit
-#   (HTTP 429) and make Trivy abort. OSV-Scanner resolves them via deps.dev instead.
+# - Trivy resolves pom.xml sub-dependencies from Maven Central, which rate-limited the
+#   GitHub runner (HTTP 429) and made Trivy abort. Fixed with a Maven mirror + offline
+#   fallback (see trivy job). OSV-Scanner resolves them via deps.dev and was not affected.
+# - First run: Renovate dry run proposed 37 branches across npm, bundler, maven, pip,
+#   .ruby-version and the GitHub Actions in this file; no branch or PR was created.
 # - Renovate >= 43 needs Node 24. Renovate 41.x (used in renov-runner) is 4 majors behind.
 # - GITHUB_TOKEN is enough for a dry run of the repo itself. OSV data
 #   (osvVulnerabilityAlerts in renovate.json) flags security updates without a PAT.
@@ -72,9 +75,35 @@ jobs:
       # - name: Install Node dependencies
       #   run: npm install
 
+      # Finding (first CI run): Maven Central answered HTTP 429 to the shared GitHub runner IP
+      # and Trivy aborted the WHOLE scan, losing the npm/Ruby/Python results too.
+      # Fix: resolve pom.xml via Google's Maven Central mirror (Trivy honours mirrors in
+      # ~/.m2/settings.xml). Skipped if the repo/runner already has its own settings.xml.
+      - name: Use Maven Central mirror
+        if: hashFiles('**/pom.xml') != ''
+        run: |
+          [ -f ~/.m2/settings.xml ] && { echo "Existing ~/.m2/settings.xml kept"; exit 0; }
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'XML'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          XML
+
+      # If remote resolution still fails, rescan with --offline-scan (direct pom.xml
+      # dependencies only) instead of losing the whole report.
       - name: Scan repository
         run: |
-          trivy fs . --scanners vuln --format json --output trivy-report.json --exit-code 0
+          if ! trivy fs . --scanners vuln --format json --output trivy-report.json --exit-code 0; then
+            echo "::warning::Trivy failed with remote dependency resolution; rescanning with --offline-scan (Maven sub-dependencies not resolved)"
+            trivy fs . --scanners vuln --offline-scan --format json --output trivy-report.json --exit-code 0
+          fi
           trivy convert --format table trivy-report.json | tee trivy-report.txt
 
       # Note: `trivy convert --ignore-unfixed` does not exist, so the gate reads the JSON.
@@ -171,6 +200,9 @@ jobs:
             echo "::warning::Renovate $RENOVATE_VERSION is behind the latest major ($LATEST). Consider bumping RENOVATE_VERSION."
           fi
 
+      # Expected log noise: "RE2 not usable" (native module skipped by --ignore-scripts) and
+      # "spawn bundler ENOENT" (Renovate tries to update Gemfile.lock for the branch it would
+      # create). Neither affects the dry-run report: no lockfile is ever written.
       # Tried: RENOVATE_TOKEN = a personal access token (needed for scanning OTHER repos and
       # reading Dependabot alerts). Not needed here: the run only reads this repo.
       - name: Run Renovate (dry run)
