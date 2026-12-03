@@ -465,8 +465,15 @@ jobs:
               || { echo "::error::DefectDojo reimport into '$3' failed: $resp"; return 1; }
             test_id=$(node -e 'const r=JSON.parse(process.argv[1]); const id=r.test_id||r.test; if(!id) process.exit(1); console.log(id)' "$resp") \
               || { echo "::error::Unexpected DefectDojo response for '$3': $resp"; return 1; }
-            echo "DefectDojo accepted '$3' (test id $test_id)"
-            echo "- DefectDojo: $3 → test $test_id" >> "$GITHUB_STEP_SUMMARY"
+            # DefectDojo's own counts for the test after this reimport, and what this run changed
+            stats=$(node -e '
+              const s = JSON.parse(process.argv[1]).statistics || {};
+              const a = s.after?.total || {}, d = s.delta || {};
+              const n = k => d[k]?.total?.total ?? "?";
+              console.log(`active ${a.active ?? "?"}, duplicates ${a.duplicate ?? "?"}, mitigated ${a.is_mitigated ?? "?"} | this run: created ${n("created")}, closed ${n("closed")}, reactivated ${n("reactivated")}, untouched ${n("untouched")}`);
+            ' "$resp")
+            echo "DefectDojo accepted '$3' (test id $test_id): $stats"
+            echo "- DefectDojo: $3 → test $test_id ($stats)" >> "$GITHUB_STEP_SUMMARY"
           }
           upload reports/trivy-report/trivy-report.json "Trivy Scan" "Trivy CVE Scan"
           if [ "$RENOVATE_RESULT" = "success" ]; then
