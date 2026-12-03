@@ -33,11 +33,6 @@ on:
   schedule:
     - cron: '0 2 * * *'
   workflow_dispatch:
-    inputs:
-      reset_defectdojo:
-        description: "Delete this repo's DefectDojo engagement first and rebuild it from scratch (its history is lost)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -367,35 +362,6 @@ jobs:
             UPLOADED_TEST_ID=$test_id
           }
           SH
-
-      # Manual runs only ("Run workflow" → reset_defectdojo). Deletes the engagement of THIS repo
-      # (with its tests and findings) so the run rebuilds it like a first run. Used while
-      # building the pilot; useful when the findings got mixed up by format changes.
-      - name: Reset DefectDojo engagement
-        if: steps.secrets.outputs.ok == 'true' && github.event_name == 'workflow_dispatch' && inputs.reset_defectdojo
-        run: |
-          api() { curl --fail-with-body -sS -H "Authorization: Token $DEFECTDOJO_TOKEN" -H "ngrok-skip-browser-warning: true" "$@"; }
-          base="${DEFECTDOJO_URL%/}/api/v2"
-          # The name filters match partially, so pick the exact name from the results
-          exact() { node -e 'const r=JSON.parse(process.argv[1]).results.find(x=>x.name===process.argv[2]); if(r) console.log(r.id)' "$1" "$2"; }
-          pid=$(exact "$(api -G "$base/products/" --data-urlencode "name=$DEFECTDOJO_PRODUCT")" "$DEFECTDOJO_PRODUCT")
-          [ -n "$pid" ] || { echo "Asset '$DEFECTDOJO_PRODUCT' not found, nothing to reset"; exit 0; }
-          eid=$(exact "$(api -G "$base/engagements/" --data-urlencode "product=$pid" --data-urlencode "name=$DEFECTDOJO_ENGAGEMENT")" "$DEFECTDOJO_ENGAGEMENT")
-          [ -n "$eid" ] || { echo "Engagement '$DEFECTDOJO_ENGAGEMENT' not found, nothing to reset"; exit 0; }
-          echo "Deleting engagement $eid '$DEFECTDOJO_ENGAGEMENT' of Asset $pid '$DEFECTDOJO_PRODUCT'"
-          api -X DELETE "$base/engagements/$eid/" > /dev/null
-          # Large deletions can run in the background in DefectDojo: wait until it is gone
-          for i in $(seq 1 36); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Token $DEFECTDOJO_TOKEN" -H "ngrok-skip-browser-warning: true" "$base/engagements/$eid/")
-            if [ "$code" = 404 ]; then
-              echo "Engagement deleted"
-              echo "- DefectDojo: engagement $eid deleted before upload (reset)" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "::error::Engagement $eid still exists after 3 minutes"
-          exit 1
 
       # Trivy goes first: its test id is needed for the links in the Renovate findings.
       - name: Upload Trivy report to DefectDojo
